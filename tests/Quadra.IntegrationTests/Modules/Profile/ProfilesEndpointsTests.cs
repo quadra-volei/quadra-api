@@ -4,6 +4,7 @@ using System.Net.Http.Json;
 using System.Text.Json;
 using FluentAssertions;
 using Microsoft.Extensions.DependencyInjection;
+using Quadra.Infrastructure.Storage;
 using Quadra.Modules.Profile.Abstractions;
 
 namespace Quadra.IntegrationTests.Modules.Profile;
@@ -299,7 +300,7 @@ public sealed class ProfilesEndpointsTests
         var client = _fx.CreateAuthenticatedClient(userId);
 
         var bigKey = $"profiles/{userId}/photo/{Guid.NewGuid()}.jpg";
-        _fx.PhotoStorage.IsWithinLimitsAsync(bigKey, Arg.Any<CancellationToken>()).Returns(false);
+        _fx.PhotoStorage.PublishPhotoAsync(bigKey, userId, PhotoKind.Avatar, Arg.Any<CancellationToken>()).Returns((string?)null);
         var response = await client.PutAsJsonAsync("/api/v1/profiles/me", Onboarding() with { PhotoObjectKey = bigKey }, Ct);
 
         response.StatusCode.Should().Be(HttpStatusCode.BadRequest);
@@ -387,7 +388,7 @@ public sealed class ProfilesEndpointsTests
         response.StatusCode.Should().Be(HttpStatusCode.Created);
         var body = await response.Content.ReadFromJsonAsync<UploadUrlDto>(Ct);
         body!.UploadUrl.Should().Be(ProfileWebApplicationFactory.StubUploadUrl);
-        body.ObjectKey.Should().StartWith($"profiles/{userId}/upload/"); // published under photo/ once saved (PhotoKeys)
+        body.ObjectKey.Should().StartWith($"uploads/{userId}/"); // published under users/{id}/{kind}/ once saved (PhotoKeys)
         body.ObjectKey.Should().EndWith(".png");
     }
 

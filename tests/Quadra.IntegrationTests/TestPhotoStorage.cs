@@ -9,7 +9,9 @@ internal static class TestPhotoStorage
     public static IProfilePhotoStorage Create()
     {
         var storage = Substitute.For<IProfilePhotoStorage>();
-        storage.IsWithinLimitsAsync(default!, default).ReturnsForAnyArgs(true);
+        // Accepts the caller's own keys unchanged (no copy to users/{id}/{kind}/ in these tests).
+        storage.PublishPhotoAsync(default!, default, default, default)
+            .ReturnsForAnyArgs(c => PhotoKeys.IsOwnedBy(c.ArgAt<string>(0), c.ArgAt<Guid>(1)) ? c.ArgAt<string>(0) : null);
         storage.ListAsync(default!, default).ReturnsForAnyArgs(Array.Empty<string>());
         return storage;
     }

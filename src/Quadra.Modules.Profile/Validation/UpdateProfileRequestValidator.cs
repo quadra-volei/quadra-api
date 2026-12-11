@@ -1,3 +1,4 @@
+using Quadra.Infrastructure.Storage;
 using FluentValidation;
 using Quadra.Modules.Profile.Contracts;
 using Quadra.Modules.Profile.Entities;
@@ -93,8 +94,7 @@ public sealed class UpdateProfileRequestValidator : AbstractValidator<UpdateProf
 
         if (context.RootContextData.TryGetValue(CallerIdKey, out var raw) && raw is Guid callerId)
         {
-            var expectedPrefix = $"profiles/{callerId}/";
-            if (!key.StartsWith(expectedPrefix, StringComparison.Ordinal))
+            if (!PhotoKeys.IsOwnedBy(key, callerId))
             {
                 context.AddFailure(
                     nameof(UpdateProfileRequest.PhotoObjectKey),

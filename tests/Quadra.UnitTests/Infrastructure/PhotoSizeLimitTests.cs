@@ -15,7 +15,10 @@ namespace Quadra.UnitTests.Infrastructure;
 /// </summary>
 public sealed class PhotoSizeLimitTests
 {
-    private const string Key = "profiles/u1/photo.jpg";
+    private static CancellationToken Ct => TestContext.Current.CancellationToken;
+
+    private static readonly Guid Owner = Guid.NewGuid();
+    private static readonly string Key = $"users/{Owner:D}/avatar/a.jpg";
 
     private readonly IAmazonS3 _s3 = Substitute.For<IAmazonS3>();
 
@@ -24,71 +27,122 @@ public sealed class PhotoSizeLimitTests
         Options.Create(new ProfilePhotoStorageOptions { ProfilePhotosBucket = "photos", MaxPhotoBytes = 1000 }),
         TimeProvider.System);
 
-    private void GivenObjectOf(long bytes) =>
-        _s3.GetObjectMetadataAsync("photos", Key, Arg.Any<CancellationToken>())
+    private void GivenObjectOf(string key, long bytes) =>
+        _s3.GetObjectMetadataAsync("photos", key, Arg.Any<CancellationToken>())
             .Returns(new GetObjectMetadataResponse { ContentLength = bytes });
 
-    [Fact]
-    public async Task A_photo_within_the_limit_is_accepted()
-    {
-        GivenObjectOf(1000);
+    private void GivenNoObject(string key) =>
+        _s3.GetObjectMetadataAsync("photos", key, Arg.Any<CancellationToken>())
+            .ThrowsAsync(new AmazonS3Exception("not found") { StatusCode = HttpStatusCode.NotFound });
 
-        (await CreateSut().IsWithinLimitsAsync(Key, TestContext.Current.CancellationToken)).Should().BeTrue();
-        await _s3.DidNotReceiveWithAnyArgs().DeleteObjectAsync(default!, default!, TestContext.Current.CancellationToken);
+    [Fact]
+    public async Task A_published_photo_within_the_limit_is_kept()
+    {
+        GivenObjectOf(Key, 1000);
+
+        (await CreateSut().PublishPhotoAsync(Key, Owner, PhotoKind.Avatar, Ct)).Should().Be(Key);
+        await _s3.DidNotReceiveWithAnyArgs().DeleteObjectAsync(default!, default!, Ct);
     }
 
     [Fact]
     public async Task An_oversized_photo_is_refused_and_deleted()
     {
-        GivenObjectOf(1001);
+        GivenObjectOf(Key, 1001);
 
-        (await CreateSut().IsWithinLimitsAsync(Key, TestContext.Current.CancellationToken)).Should().BeFalse();
+        (await CreateSut().PublishPhotoAsync(Key, Owner, PhotoKind.Avatar, Ct)).Should().BeNull();
         await _s3.Received(1).DeleteObjectAsync("photos", Key, Arg.Any<CancellationToken>());
     }
 
     [Fact]
     public async Task A_key_with_no_uploaded_object_is_refused()
     {
-        _s3.GetObjectMetadataAsync("photos", Key, Arg.Any<CancellationToken>())
-            .ThrowsAsync(new AmazonS3Exception("not found") { StatusCode = HttpStatusCode.NotFound });
+        GivenNoObject(Key);
 
-        (await CreateSut().IsWithinLimitsAsync(Key, TestContext.Current.CancellationToken)).Should().BeFalse();
+        (await CreateSut().PublishPhotoAsync(Key, Owner, PhotoKind.Avatar, Ct)).Should().BeNull();
+    }
+
+    [Theory]
+    [InlineData("uploads/{other}/a.jpg")]
+    [InlineData("users/{other}/avatar/a.jpg")]
+    [InlineData("profiles/{other}/photo/a.jpg")]
+    [InlineData("users/{owner}/../{other}/avatar/a.jpg")]
+    [InlineData("users/{owner}/")]
+    [InlineData("a.jpg")]
+    public async Task A_key_outside_the_callers_folders_is_refused_without_touching_the_bucket(string template)
+    {
+        var key = template.Replace("{owner}", Owner.ToString("D")).Replace("{other}", Guid.NewGuid().ToString("D"));
+
+        (await CreateSut().PublishPhotoAsync(key, Owner, PhotoKind.Post, Ct)).Should().BeNull();
+        _s3.ReceivedCalls().Should().BeEmpty();
     }
 
     // Audit 2026-11-24, photo-check-bypass-by-presigned-put-reuse: the upload URL writes to an
-    // upload key; a checked upload is copied to the photo key that reads use, and the upload deleted.
-    private const string Upload = "profiles/u1/upload/a.jpg";
-    private const string Published = "profiles/u1/photo/a.jpg";
+    // upload key; a checked upload is copied to the key reads use (by kind, #119), and the upload deleted.
+    private static readonly string Upload = $"uploads/{Owner:D}/a.jpg";
 
-    [Fact]
-    public async Task A_checked_upload_is_published_under_a_key_the_upload_url_cannot_reach()
+    [Theory]
+    [InlineData(PhotoKind.Avatar, "avatar")]
+    [InlineData(PhotoKind.Card, "card")]
+    [InlineData(PhotoKind.Post, "posts")]
+    [InlineData(PhotoKind.MatchCover, "match-covers")]
+    [InlineData(PhotoKind.Ad, "ads")]
+    public async Task A_checked_upload_is_published_in_the_folder_of_its_kind(PhotoKind kind, string folder)
     {
-        _s3.GetObjectMetadataAsync("photos", Upload, Arg.Any<CancellationToken>())
-            .Returns(new GetObjectMetadataResponse { ContentLength = 10 });
+        var published = $"users/{Owner:D}/{folder}/a.jpg";
+        GivenObjectOf(Upload, 10);
 
-        (await CreateSut().IsWithinLimitsAsync(Upload, TestContext.Current.CancellationToken)).Should().BeTrue();
+        (await CreateSut().PublishPhotoAsync(Upload, Owner, kind, Ct)).Should().Be(published);
 
-        await _s3.Received(1).CopyObjectAsync("photos", Upload, "photos", Published, Arg.Any<CancellationToken>());
+        await _s3.Received(1).CopyObjectAsync("photos", Upload, "photos", published, Arg.Any<CancellationToken>());
         await _s3.Received(1).DeleteObjectAsync("photos", Upload, Arg.Any<CancellationToken>());
     }
 
     [Fact]
-    public async Task Reads_of_an_upload_key_are_served_from_the_published_photo()
+    public async Task Saving_the_same_upload_again_answers_the_published_photo()
     {
-        _s3.GetPreSignedURLAsync(Arg.Any<GetPreSignedUrlRequest>()).Returns(c => "signed:" + c.Arg<GetPreSignedUrlRequest>().Key);
+        var published = $"users/{Owner:D}/posts/a.jpg";
+        GivenNoObject(Upload);
+        GivenObjectOf(published, 10);
 
-        (await CreateSut().GetReadUrlAsync(Upload, TestContext.Current.CancellationToken)).Should().Be("signed:" + Published);
+        (await CreateSut().PublishPhotoAsync(Upload, Owner, PhotoKind.Post, Ct)).Should().Be(published);
+        await _s3.DidNotReceiveWithAnyArgs().CopyObjectAsync(default!, default!, default!, default!, Ct);
     }
 
     [Fact]
-    public async Task Saving_the_same_upload_key_again_checks_the_published_photo()
+    public async Task A_legacy_upload_key_is_published_in_the_new_layout()
     {
-        _s3.GetObjectMetadataAsync("photos", Upload, Arg.Any<CancellationToken>())
-            .ThrowsAsync(new AmazonS3Exception("not found") { StatusCode = HttpStatusCode.NotFound });
-        _s3.GetObjectMetadataAsync("photos", Published, Arg.Any<CancellationToken>())
-            .Returns(new GetObjectMetadataResponse { ContentLength = 10 });
+        var legacy = $"profiles/{Owner:D}/upload/a.jpg";
+        GivenObjectOf(legacy, 10);
 
-        (await CreateSut().IsWithinLimitsAsync(Upload, TestContext.Current.CancellationToken)).Should().BeTrue();
-        await _s3.DidNotReceiveWithAnyArgs().CopyObjectAsync(default!, default!, default!, default!, TestContext.Current.CancellationToken);
+        (await CreateSut().PublishPhotoAsync(legacy, Owner, PhotoKind.MatchCover, Ct))
+            .Should().Be($"users/{Owner:D}/match-covers/a.jpg");
+    }
+
+    [Fact]
+    public async Task A_legacy_photo_key_sent_back_unchanged_is_kept()
+    {
+        var legacy = $"profiles/{Owner:D}/photo/a.jpg";
+        GivenObjectOf(legacy, 10);
+
+        (await CreateSut().PublishPhotoAsync(legacy, Owner, PhotoKind.Avatar, Ct)).Should().Be(legacy);
+        await _s3.DidNotReceiveWithAnyArgs().CopyObjectAsync(default!, default!, default!, default!, Ct);
+    }
+
+    [Theory]
+    [InlineData("users/{owner}/avatar/a.jpg", "users/{owner}/avatar/a.jpg")]
+    [InlineData("profiles/{owner}/photo/a.jpg", "profiles/{owner}/photo/a.jpg")]
+    [InlineData("profiles/{owner}/upload/a.jpg", "profiles/{owner}/photo/a.jpg")]
+    public async Task Reads_are_served_from_the_stored_key_and_legacy_uploads_from_their_photo_copy(string stored, string read)
+    {
+        _s3.GetPreSignedURLAsync(Arg.Any<GetPreSignedUrlRequest>()).Returns(c => "signed:" + c.Arg<GetPreSignedUrlRequest>().Key);
+        string Fill(string t) => t.Replace("{owner}", Owner.ToString("D"));
+
+        (await CreateSut().GetReadUrlAsync(Fill(stored), Ct)).Should().Be("signed:" + Fill(read));
+    }
+
+    [Fact]
+    public void A_new_upload_key_holds_only_the_account_id_and_a_random_name()
+    {
+        PhotoKeys.NewUpload(Owner, "jpg").Should().MatchRegex($"^uploads/{Owner:D}/[0-9a-f]{{8}}(-[0-9a-f]{{4}}){{3}}-[0-9a-f]{{12}}\\.jpg$");
     }
 }

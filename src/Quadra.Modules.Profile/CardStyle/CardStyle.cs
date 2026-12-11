@@ -67,7 +67,7 @@ public sealed class UpdateCardStyleRequestValidator : AbstractValidator<UpdateCa
             // The caller may only point at an object of their own (see the upload-url endpoint).
             var owned = context.RootContextData.TryGetValue(CallerIdKey, out var raw)
                 && raw is Guid callerId
-                && key.StartsWith($"profiles/{callerId}/", StringComparison.Ordinal);
+                && PhotoKeys.IsOwnedBy(key, callerId);
             if (key.Length > 512 || !owned)
             {
                 context.AddFailure(nameof(UpdateCardStyleRequest.PhotoObjectKey),
@@ -195,14 +195,20 @@ public sealed class CardStyleController : ControllerBase
             return ValidationProblem(ModelState);
         }
 
-        // The key is the caller's (validator); the uploaded object must also fit the limit (SEC-13).
-        if (!string.IsNullOrEmpty(request.PhotoObjectKey)
-            && !await photoStorage.IsWithinLimitsAsync(request.PhotoObjectKey, cancellationToken))
+        // The key is the caller's (validator); the uploaded object must also fit the limit (SEC-13)
+        // and is published under users/{callerId}/card/, the key stored (DECISIONS #119).
+        if (!string.IsNullOrEmpty(request.PhotoObjectKey))
         {
-            ModelState.AddModelError(nameof(request.PhotoObjectKey), "The photo is missing, larger than 10 MB or refused by the content check.");
-            var refused = ProblemDetailsFactory.CreateValidationProblemDetails(HttpContext, ModelState);
-            refused.Extensions[PhotoProblem.CodeKey] = PhotoProblem.PhotoRefused;
-            return BadRequest(refused);
+            var photo = await photoStorage.PublishPhotoAsync(request.PhotoObjectKey, callerId, PhotoKind.Card, cancellationToken);
+            if (photo is null)
+            {
+                ModelState.AddModelError(nameof(request.PhotoObjectKey), "The photo is missing, larger than 10 MB or refused by the content check.");
+                var refused = ProblemDetailsFactory.CreateValidationProblemDetails(HttpContext, ModelState);
+                refused.Extensions[PhotoProblem.CodeKey] = PhotoProblem.PhotoRefused;
+                return BadRequest(refused);
+            }
+
+            request = request with { PhotoObjectKey = photo };
         }
 
         try
