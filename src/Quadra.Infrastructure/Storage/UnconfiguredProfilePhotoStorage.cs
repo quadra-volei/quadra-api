@@ -20,9 +20,10 @@ public sealed class UnconfiguredProfilePhotoStorage : IProfilePhotoStorage
         return Task.FromResult<string?>(null);
     }
 
-    public Task<bool> IsWithinLimitsAsync(string objectKey, CancellationToken cancellationToken)
+    public Task<string?> PublishPhotoAsync(string objectKey, Guid ownerId, PhotoKind kind, CancellationToken cancellationToken)
     {
-        return Task.FromResult(true);
+        // No object can exist and no URL is ever served; a key outside the caller's folders is still refused.
+        return Task.FromResult(PhotoKeys.IsOwnedBy(objectKey, ownerId) ? objectKey : null);
     }
 
     public Task<IReadOnlyList<string>> ListAsync(string prefix, CancellationToken cancellationToken)

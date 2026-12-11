@@ -49,24 +49,32 @@ public sealed class S3ProfilePhotoStorage : IProfilePhotoStorage
     }
 
     /// <inheritdoc/>
-    public async Task<bool> IsWithinLimitsAsync(string objectKey, CancellationToken cancellationToken)
+    public async Task<string?> PublishPhotoAsync(string objectKey, Guid ownerId, PhotoKind kind, CancellationToken cancellationToken)
     {
+        if (!PhotoKeys.IsOwnedBy(objectKey, ownerId))
+        {
+            return null;
+        }
+
         if (!PhotoKeys.IsUpload(objectKey))
         {
-            return await CheckAsync(objectKey, cancellationToken);
+            // Already published (the app sends the saved key back): check it again and keep it.
+            return await CheckAsync(objectKey, cancellationToken) ? objectKey : null;
         }
 
         // A fresh upload: check it, then publish a copy the upload URL cannot reach and drop the upload.
-        var published = PhotoKeys.Published(objectKey);
+        var published = PhotoKeys.PublishedAs(objectKey, ownerId, kind);
         if (await CheckAsync(objectKey, cancellationToken))
         {
             await _s3.CopyObjectAsync(_options.ProfilePhotosBucket, objectKey, _options.ProfilePhotosBucket, published, cancellationToken);
             await _s3.DeleteObjectAsync(_options.ProfilePhotosBucket, objectKey, cancellationToken);
-            return true;
+            return published;
         }
 
-        // Nothing at the upload key any more: the same key saved again after it was published.
-        return await ExistsAsync(objectKey, cancellationToken) is false && await CheckAsync(published, cancellationToken);
+        // Nothing at the upload key any more: the same upload saved again (a retry) after it was published.
+        return await ExistsAsync(objectKey, cancellationToken) is false && await CheckAsync(published, cancellationToken)
+            ? published
+            : null;
     }
 
     private async Task<bool> ExistsAsync(string objectKey, CancellationToken cancellationToken)
@@ -86,18 +94,21 @@ public sealed class S3ProfilePhotoStorage : IProfilePhotoStorage
     public async Task<int> DeleteStaleUploadsAsync(Guid userId, TimeSpan olderThan, CancellationToken cancellationToken)
     {
         var cutoff = _timeProvider.GetUtcNow() - olderThan;
-        var request = new ListObjectsV2Request { BucketName = _options.ProfilePhotosBucket, Prefix = $"profiles/{userId}{PhotoKeys.UploadSegment}" };
         var stale = new List<string>();
-        ListObjectsV2Response response;
-        do
+        foreach (var prefix in new[] { PhotoKeys.UploadsOf(userId), $"{PhotoKeys.LegacyRoot}{userId:D}/upload/" })
         {
-            response = await _s3.ListObjectsV2Async(request, cancellationToken);
-            stale.AddRange((response.S3Objects ?? [])
-                .Where(o => o.LastModified is { } modified && new DateTimeOffset(modified.ToUniversalTime()) < cutoff)
-                .Select(o => o.Key));
-            request.ContinuationToken = response.NextContinuationToken;
+            var request = new ListObjectsV2Request { BucketName = _options.ProfilePhotosBucket, Prefix = prefix };
+            ListObjectsV2Response response;
+            do
+            {
+                response = await _s3.ListObjectsV2Async(request, cancellationToken);
+                stale.AddRange((response.S3Objects ?? [])
+                    .Where(o => o.LastModified is { } modified && new DateTimeOffset(modified.ToUniversalTime()) < cutoff)
+                    .Select(o => o.Key));
+                request.ContinuationToken = response.NextContinuationToken;
+            }
+            while (response.IsTruncated == true);
         }
-        while (response.IsTruncated == true);
 
         foreach (var key in stale)
         {
@@ -133,7 +144,7 @@ public sealed class S3ProfilePhotoStorage : IProfilePhotoStorage
 
     /// <inheritdoc/>
     public async Task<string?> GetReadUrlAsync(string objectKey, CancellationToken cancellationToken) =>
-        await SignGetAsync(PhotoKeys.Published(objectKey));
+        await SignGetAsync(PhotoKeys.ReadKey(objectKey));
 
     private Task<string> SignGetAsync(string objectKey)
     {
@@ -189,12 +200,12 @@ public sealed class S3ProfilePhotoStorage : IProfilePhotoStorage
         return keys.Count;
     }
 
-    // A prefix like "" or "profiles/" would reach other people's photos: only one person's folder.
+    // A prefix like "" or "users/" would reach other people's photos: only one person's folder.
     private static void EnsurePersonPrefix(string prefix)
     {
-        if (!System.Text.RegularExpressions.Regex.IsMatch(prefix, "^profiles/[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}/$"))
+        if (!System.Text.RegularExpressions.Regex.IsMatch(prefix, "^(uploads|users|profiles)/[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}/$"))
         {
-            throw new ArgumentException("Only one person's photo folder (profiles/{userId}/) may be listed or deleted.", nameof(prefix));
+            throw new ArgumentException("Only one of a person's photo folders (PhotoKeys.FoldersOf) may be listed or deleted.", nameof(prefix));
         }
     }
 }

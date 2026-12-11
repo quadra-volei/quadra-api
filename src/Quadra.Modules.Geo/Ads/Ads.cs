@@ -517,12 +517,12 @@ public sealed class AdsHandler
             linkValue = arenaId.ToString();
         }
 
-        var photo = string.IsNullOrWhiteSpace(request.PhotoObjectKey) ? null : request.PhotoObjectKey;
-        if (photo is not null
-            && (!photo.StartsWith($"profiles/{callerId}/", StringComparison.Ordinal)
-                || !await _photos.IsWithinLimitsAsync(photo, cancellationToken)))
+        // Published under users/{callerId}/ads/ and that key stored (DECISIONS #119).
+        string? photo = null;
+        if (!string.IsNullOrWhiteSpace(request.PhotoObjectKey))
         {
-            throw new AdRequestException("The photo was not accepted.");
+            photo = await _photos.PublishPhotoAsync(request.PhotoObjectKey, callerId, PhotoKind.Ad, cancellationToken)
+                ?? throw new AdRequestException("The photo was not accepted.");
         }
 
         var ad = new Ad

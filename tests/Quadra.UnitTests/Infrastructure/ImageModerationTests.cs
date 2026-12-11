@@ -78,14 +78,16 @@ public sealed class ImageModerationTests
     public async Task A_refused_photo_is_deleted_before_its_key_can_be_saved()
     {
         var s3 = Substitute.For<IAmazonS3>();
-        s3.GetObjectMetadataAsync("photos", "profiles/u1/p.jpg", Arg.Any<CancellationToken>())
+        var owner = Guid.NewGuid();
+        var key = $"users/{owner:D}/avatar/p.jpg";
+        s3.GetObjectMetadataAsync("photos", key, Arg.Any<CancellationToken>())
             .Returns(new GetObjectMetadataResponse { ContentLength = 100 });
         var moderator = Substitute.For<IImageModerator>();
         moderator.IsAllowedAsync(default!, TestContext.Current.CancellationToken).ReturnsForAnyArgs(false);
         var storage = new S3ProfilePhotoStorage(
             s3, Options.Create(new ProfilePhotoStorageOptions { ProfilePhotosBucket = "photos" }), TimeProvider.System, moderator);
 
-        (await storage.IsWithinLimitsAsync("profiles/u1/p.jpg", TestContext.Current.CancellationToken)).Should().BeFalse();
-        await s3.Received(1).DeleteObjectAsync("photos", "profiles/u1/p.jpg", Arg.Any<CancellationToken>());
+        (await storage.PublishPhotoAsync(key, owner, PhotoKind.Avatar, TestContext.Current.CancellationToken)).Should().BeNull();
+        await s3.Received(1).DeleteObjectAsync("photos", key, Arg.Any<CancellationToken>());
     }
 }

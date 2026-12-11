@@ -28,16 +28,20 @@ public interface IProfilePhotoStorage
     Task<string?> GetReadUrlAsync(string objectKey, CancellationToken cancellationToken);
 
     /// <summary>
-    /// True when the object uploaded at <paramref name="objectKey"/> exists and is at most
-    /// <see cref="ProfilePhotoStorageOptions.MaxPhotoBytes"/>. A presigned PUT cannot cap the size
-    /// (SEC-13), so every route that saves an uploaded key asks this first; an oversized object is
-    /// deleted. True when no storage is configured: no object can exist and no URL is ever served.
+    /// Checks the photo the caller saves as a <paramref name="kind"/> and answers the key to store, or
+    /// <c>null</c> when it is refused. A fresh upload (<c>uploads/{userId}/{file}</c>) must exist, be at
+    /// most <see cref="ProfilePhotoStorageOptions.MaxPhotoBytes"/> (SEC-13) and pass the content check
+    /// (DECISIONS #76); it is then copied to <c>users/{userId}/{kind}/{file}</c> and the upload deleted,
+    /// so the still-valid upload URL can never replace it. A key already published (the app sends the
+    /// saved key back unchanged) is checked again and kept. A key outside the caller's folders, a
+    /// missing object or a refused one answers <c>null</c>; a refused object is deleted. With no
+    /// storage configured the key is answered unchanged (no object can exist, no URL is ever served).
     /// </summary>
-    Task<bool> IsWithinLimitsAsync(string objectKey, CancellationToken cancellationToken);
+    Task<string?> PublishPhotoAsync(string objectKey, Guid ownerId, PhotoKind kind, CancellationToken cancellationToken);
 
     /// <summary>
-    /// Every object key under <paramref name="prefix"/> (e.g. <c>profiles/{userId}/</c>, where all of a
-    /// person's uploads live). Empty when no storage is configured.
+    /// Every object key under <paramref name="prefix"/>, one of a person's folders
+    /// (<see cref="PhotoKeys.FoldersOf"/>). Empty when no storage is configured.
     /// </summary>
     Task<IReadOnlyList<string>> ListAsync(string prefix, CancellationToken cancellationToken);
 
@@ -48,29 +52,94 @@ public interface IProfilePhotoStorage
     Task<int> DeleteAllAsync(string prefix, CancellationToken cancellationToken);
 
     /// <summary>
-    /// Deletes the person's uploads that were never saved (still under <c>profiles/{userId}/upload/</c>)
+    /// Deletes the person's uploads that were never saved (still under <c>uploads/{userId}/</c>)
     /// and are older than <paramref name="olderThan"/>. Nothing to do when no storage is configured.
     /// </summary>
     Task<int> DeleteStaleUploadsAsync(Guid userId, TimeSpan olderThan, CancellationToken cancellationToken) =>
         Task.FromResult(0);
 }
 
+/// <summary>What a saved photo is for; names its folder under <c>users/{userId}/</c>.</summary>
+public enum PhotoKind
+{
+    Avatar,
+    Card,
+    Post,
+    MatchCover,
+    Ad,
+}
+
 /// <summary>
-/// Upload keys and the keys photos are served from (audit 2026-11-24, photo-check-bypass). The
-/// presigned PUT writes to <c>profiles/{id}/upload/{file}</c>; once checked, the object is copied
-/// to <c>profiles/{id}/photo/{file}</c> and the upload deleted. Reads always use the photo key, so
-/// another PUT to the still-valid upload URL can never replace a photo that passed the check.
+/// Layout of the photo bucket (DECISIONS #119). One bucket per environment (<c>photos</c>,
+/// <c>photos-dev</c>); inside it:
+/// <code>
+/// uploads/{userId}/{uuid}.{ext}               presigned PUT target, never served; gone once saved or after 1 h
+/// users/{userId}/avatar/{uuid}.{ext}          profile photo
+/// users/{userId}/card/{uuid}.{ext}            card background
+/// users/{userId}/posts/{uuid}.{ext}           post photo
+/// users/{userId}/match-covers/{uuid}.{ext}    cover of a match the person organizes
+/// users/{userId}/ads/{uuid}.{ext}             photo of an ad the person bought
+/// </code>
+/// The database stores the published <c>users/…</c> key. Everything of a person sits under
+/// <c>uploads/{userId}/</c> and <c>users/{userId}/</c>, so account deletion removes two folders.
+/// Keys never carry names, phones or other personal data: only the account id and a random file
+/// name. Legacy keys (<c>profiles/{userId}/photo/…</c> and <c>profiles/{userId}/upload/…</c>, before
+/// #119) are still read, accepted when the app sends them back and erased with the account until
+/// the objects are moved; then <see cref="LegacyRoot"/> goes.
 /// </summary>
 public static class PhotoKeys
 {
-    public const string UploadSegment = "/upload/";
-    public const string PhotoSegment = "/photo/";
+    public const string UploadsRoot = "uploads/";
+    public const string UsersRoot = "users/";
+    public const string LegacyRoot = "profiles/";
 
-    public static bool IsUpload(string objectKey) => objectKey.Contains(UploadSegment, StringComparison.Ordinal);
+    private const string LegacyUploadSegment = "/upload/";
+    private const string LegacyPhotoSegment = "/photo/";
 
-    /// <summary>The key a saved photo is served from (the same key when it is not an upload key).</summary>
-    public static string Published(string objectKey) =>
-        IsUpload(objectKey) ? objectKey.Replace(UploadSegment, PhotoSegment, StringComparison.Ordinal) : objectKey;
+    /// <summary>A fresh upload key for <paramref name="userId"/>.</summary>
+    public static string NewUpload(Guid userId, string extension) =>
+        $"{UploadsRoot}{userId:D}/{Guid.NewGuid():D}.{extension}";
+
+    /// <summary>Folder of <paramref name="userId"/>'s unsaved uploads.</summary>
+    public static string UploadsOf(Guid userId) => $"{UploadsRoot}{userId:D}/";
+
+    /// <summary>Every folder holding <paramref name="userId"/>'s objects (export and erasure).</summary>
+    public static IReadOnlyList<string> FoldersOf(Guid userId) =>
+        [UploadsOf(userId), $"{UsersRoot}{userId:D}/", $"{LegacyRoot}{userId:D}/"];
+
+    /// <summary>The folder name of a <see cref="PhotoKind"/> under <c>users/{userId}/</c>.</summary>
+    public static string FolderName(PhotoKind kind) => kind switch
+    {
+        PhotoKind.Avatar => "avatar",
+        PhotoKind.Card => "card",
+        PhotoKind.Post => "posts",
+        PhotoKind.MatchCover => "match-covers",
+        PhotoKind.Ad => "ads",
+        _ => throw new ArgumentOutOfRangeException(nameof(kind), kind, null),
+    };
+
+    /// <summary>True when <paramref name="objectKey"/> is in one of <paramref name="userId"/>'s folders.</summary>
+    public static bool IsOwnedBy(string objectKey, Guid userId) =>
+        !objectKey.Contains("..", StringComparison.Ordinal)
+        && FoldersOf(userId).Any(f => objectKey.StartsWith(f, StringComparison.Ordinal) && objectKey.Length > f.Length);
+
+    /// <summary>True for a key the presigned PUT writes to (never served as it is).</summary>
+    public static bool IsUpload(string objectKey) =>
+        objectKey.StartsWith(UploadsRoot, StringComparison.Ordinal)
+        || (objectKey.StartsWith(LegacyRoot, StringComparison.Ordinal) && objectKey.Contains(LegacyUploadSegment, StringComparison.Ordinal));
+
+    /// <summary>The key an upload of <paramref name="ownerId"/> is published to as a <paramref name="kind"/>.</summary>
+    public static string PublishedAs(string uploadKey, Guid ownerId, PhotoKind kind) =>
+        $"{UsersRoot}{ownerId:D}/{FolderName(kind)}/{uploadKey[(uploadKey.LastIndexOf('/') + 1)..]}";
+
+    /// <summary>
+    /// The key a stored key is read from. Only a legacy upload key (saved before #119, when the
+    /// database kept the upload key) differs: it is served from its <c>/photo/</c> copy.
+    /// </summary>
+    public static string ReadKey(string objectKey) =>
+        objectKey.StartsWith(LegacyRoot, StringComparison.Ordinal) && objectKey.Contains(LegacyUploadSegment, StringComparison.Ordinal)
+            ? objectKey.Replace(LegacyUploadSegment, LegacyPhotoSegment, StringComparison.Ordinal)
+            : objectKey;
 }
 
 /// <summary>

@@ -108,11 +108,11 @@ public sealed class MatchesController : ControllerBase
             return ValidationProblem(ModelState);
         }
 
-        // ponytail: the cover reuses the profile-photo upload URL (as post photos do), so its key
-        // lives under profiles/{userId}/. Give covers their own prefix if that ever matters.
+        // The cover comes from the photo upload URL; saving it publishes a checked copy under
+        // users/{callerId}/match-covers/ and that key is stored (DECISIONS #119).
+        string? cover = null;
         if (!string.IsNullOrWhiteSpace(request.CoverObjectKey)
-            && (!request.CoverObjectKey.StartsWith($"profiles/{callerId}/", StringComparison.Ordinal)
-                || !await photoStorage.IsWithinLimitsAsync(request.CoverObjectKey, cancellationToken)))
+            && (cover = await photoStorage.PublishPhotoAsync(request.CoverObjectKey, callerId, PhotoKind.MatchCover, cancellationToken)) is null)
         {
             ModelState.AddModelError(nameof(request.CoverObjectKey), "The cover must be an image the caller uploaded, up to 10 MB, that passes the content check.");
             var refused = ProblemDetailsFactory.CreateValidationProblemDetails(HttpContext, ModelState);
@@ -146,7 +146,7 @@ public sealed class MatchesController : ControllerBase
             PriceMonthly: request.PriceMonthly,
             RecurrenceDays: request.RecurrenceDays,
             ConfirmationOpensHoursBefore: request.ConfirmationOpensHoursBefore,
-            CoverObjectKey: string.IsNullOrWhiteSpace(request.CoverObjectKey) ? null : request.CoverObjectKey,
+            CoverObjectKey: cover,
             PlaceId: request.PlaceId,
             ArenaId: request.ArenaId,
             Gender: request.Gender,
@@ -251,14 +251,19 @@ public sealed class MatchesController : ControllerBase
             return ValidationProblem(ModelState);
         }
 
-        if (!string.IsNullOrEmpty(request.CoverObjectKey)
-            && (!request.CoverObjectKey.StartsWith($"profiles/{callerId}/", StringComparison.Ordinal)
-                || !await photoStorage.IsWithinLimitsAsync(request.CoverObjectKey, cancellationToken)))
+        // A new cover is published under users/{callerId}/match-covers/ and that key stored (#119).
+        if (!string.IsNullOrEmpty(request.CoverObjectKey))
         {
-            ModelState.AddModelError(nameof(request.CoverObjectKey), "The cover must be an image the caller uploaded, up to 10 MB, that passes the content check.");
-            var refused = ProblemDetailsFactory.CreateValidationProblemDetails(HttpContext, ModelState);
-            refused.Extensions[PhotoProblem.CodeKey] = PhotoProblem.PhotoRefused;
-            return BadRequest(refused);
+            var cover = await photoStorage.PublishPhotoAsync(request.CoverObjectKey, callerId, PhotoKind.MatchCover, cancellationToken);
+            if (cover is null)
+            {
+                ModelState.AddModelError(nameof(request.CoverObjectKey), "The cover must be an image the caller uploaded, up to 10 MB, that passes the content check.");
+                var refused = ProblemDetailsFactory.CreateValidationProblemDetails(HttpContext, ModelState);
+                refused.Extensions[PhotoProblem.CodeKey] = PhotoProblem.PhotoRefused;
+                return BadRequest(refused);
+            }
+
+            request = request with { CoverObjectKey = cover };
         }
 
         try

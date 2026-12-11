@@ -22,8 +22,9 @@ public sealed class CreatePhotoUploadUrlHandler
         CancellationToken cancellationToken)
     {
         var extension = ExtensionFor(contentType);
-        // The upload goes to an upload key; saving it publishes a checked copy (PhotoKeys).
-        var objectKey = $"profiles/{callerId}{PhotoKeys.UploadSegment}{Guid.NewGuid()}.{extension}";
+        // The upload goes to uploads/{callerId}/; the route that saves it publishes a checked copy
+        // under users/{callerId}/{kind}/ (PhotoKeys, DECISIONS #119).
+        var objectKey = PhotoKeys.NewUpload(callerId, extension);
 
         // Uploads never saved are dropped once their URL has long expired, so they cannot pile up
         // in the bucket (audit 2026-11-24, unconfirmed-upload-unbounded-storage).

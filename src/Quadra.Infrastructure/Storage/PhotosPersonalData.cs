@@ -4,8 +4,9 @@ namespace Quadra.Infrastructure.Storage;
 
 /// <summary>
 /// Photo part of account export and deletion (SEC-14): every upload of a person (profile photo,
-/// posts, match covers, card background, ads) lives under <c>profiles/{userId}/</c> in the bucket.
-/// Export lists the keys; deletion removes the whole folder. The modules clear their own keys that
+/// posts, match covers, card background, ads) lives in their folders (<see cref="PhotoKeys.FoldersOf"/>:
+/// <c>uploads/{userId}/</c>, <c>users/{userId}/</c> and the legacy <c>profiles/{userId}/</c>).
+/// Export lists the keys; deletion removes the folders. The modules clear their own keys that
 /// point there (match covers and paid ads that outlive the account), so nothing links to a gone file.
 /// </summary>
 public sealed class PhotosPersonalData : IPersonalDataStore
@@ -19,11 +20,22 @@ public sealed class PhotosPersonalData : IPersonalDataStore
 
     public string Section => "photos";
 
-    public static string FolderOf(Guid userId) => $"profiles/{userId:D}/";
+    public async Task<object> ExportAsync(Guid userId, CancellationToken cancellationToken)
+    {
+        var keys = new List<string>();
+        foreach (var folder in PhotoKeys.FoldersOf(userId))
+        {
+            keys.AddRange(await _storage.ListAsync(folder, cancellationToken));
+        }
 
-    public async Task<object> ExportAsync(Guid userId, CancellationToken cancellationToken) =>
-        new { Keys = await _storage.ListAsync(FolderOf(userId), cancellationToken) };
+        return new { Keys = keys };
+    }
 
-    public Task EraseAsync(Guid userId, CancellationToken cancellationToken) =>
-        _storage.DeleteAllAsync(FolderOf(userId), cancellationToken);
+    public async Task EraseAsync(Guid userId, CancellationToken cancellationToken)
+    {
+        foreach (var folder in PhotoKeys.FoldersOf(userId))
+        {
+            await _storage.DeleteAllAsync(folder, cancellationToken);
+        }
+    }
 }

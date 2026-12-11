@@ -294,13 +294,17 @@ public sealed class PostsHandler
             return (null, CreatePostFailure.TooMany);
         }
 
-        // ponytail: post photos reuse the profile-photo upload URL, so their keys live under
-        // profiles/{userId}/. Give posts their own prefix when a second kind of media arrives.
-        if (!string.IsNullOrWhiteSpace(request.PhotoObjectKey)
-            && (!request.PhotoObjectKey.StartsWith($"profiles/{callerId}/", StringComparison.Ordinal)
-                || !await _photoStorage.IsWithinLimitsAsync(request.PhotoObjectKey, cancellationToken)))
+        // The photo comes from the photo upload URL; saving publishes it under
+        // users/{callerId}/posts/ and the published key is stored (DECISIONS #119).
+        if (!string.IsNullOrWhiteSpace(request.PhotoObjectKey))
         {
-            return (null, CreatePostFailure.PhotoNotOwned);
+            var photo = await _photoStorage.PublishPhotoAsync(request.PhotoObjectKey, callerId, PhotoKind.Post, cancellationToken);
+            if (photo is null)
+            {
+                return (null, CreatePostFailure.PhotoNotOwned);
+            }
+
+            request = request with { PhotoObjectKey = photo };
         }
 
         var sharesMatch = string.IsNullOrWhiteSpace(request.Text) && string.IsNullOrWhiteSpace(request.PhotoObjectKey);
